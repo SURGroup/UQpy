@@ -30,6 +30,7 @@ class FminCobyla:
             return fmin_cobyla(
                 function,
                 initial_guess,
+                cons=(),
                 args=args,
                 rhobeg=1.0,
                 rhoend=0.0001,

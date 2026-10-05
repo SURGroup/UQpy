@@ -164,8 +164,8 @@ ax.plot(X_test,y_test,'r--',linewidth=2,label='Test Function')
 ax.plot(X_train,y_train,'bo',markerfacecolor='b', markersize=10, label='Training Data')
 ax.plot(X_test,y_pred3,'b-', lw=2, label='GP Prediction')
 ax.plot(X_test, np.zeros((X_test.shape[0],1)))
-ax.fill_between(X_test.flatten(), y_pred3-1.96*y_std3,
-                y_pred3+1.96*y_std3,
+ax.fill_between(X_test.flatten(), (y_pred3-1.96*y_std3).flatten(),
+                (y_pred3+1.96*y_std3).flatten(),
                 facecolor='yellow',label='95% Credibility Interval')
 ax.tick_params(axis='both', which='major', labelsize=12)
 ax.set_xlabel('x', fontsize=15)
@@ -192,4 +192,4 @@ y_ - 2*ys_
 # %%
 
 y_ = gpr3.predict(X_train, return_std=False)
-np.abs(y_train[:, 0]-y_) - 0.03
+np.abs(y_train-y_) - 0.03

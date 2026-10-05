@@ -89,20 +89,20 @@ class GaussianProcessRegression(Surrogate):
         self.F, self.K = None, None
         self.cc, self.alpha_ = None, None
         self.mu = 0
-
-        if bounds is None:
-            if isinstance(self.optimizer, type(None)) or isinstance(
-                self.optimizer._bounds, type(None)
-            ):
-                self._define_bounds()
-            else:
-                self.bounds = self.optimizer._bounds
-
-        self.jac = False
         self.random_state = process_random_state(random_state)
 
+        if bounds is None:
+            # FminCobyla has no bounds attribute.
+            optimizer_bounds = getattr(self.optimizer, "_bounds", None)
+            if optimizer_bounds is None:
+                self._define_bounds()
+            else:
+                self.bounds = optimizer_bounds
+
+        self.jac = False
+
     def _define_bounds(self):
-        bounds_ = [[10**-3, 10**3]] * self.hyperparameters.shape[0]
+        bounds_ = [[10**-3, 10**3] for _ in range(self.hyperparameters.shape[0])]
         if self.noise:
             bounds_[-1] = [10**-10, 10**-1]
         self.bounds = bounds_
@@ -179,12 +179,10 @@ class GaussianProcessRegression(Surrogate):
 
         # Maximum Likelihood Estimation : Solving optimization problem to calculate hyperparameters
         if self.optimizer is not None:
-            # To ensure that cholesky of covariance matrix is computed again during optimization
-            self.alpha_ = None
             lb = [np.log10(xy[0]) for xy in self.bounds]
             ub = [np.log10(xy[1]) for xy in self.bounds]
 
-            starting_point = np.random.uniform(
+            starting_point = self.random_state.uniform(
                 low=lb, high=ub, size=(self.optimizations_number, len(self.bounds))
             )
             starting_point[0, :] = np.log10(self.hyperparameters)
@@ -229,37 +227,12 @@ class GaussianProcessRegression(Surrogate):
             t = np.argmin(fun_value)
             self.hyperparameters = 10 ** minimizer[t, :]
 
-        # Updated Correlation matrix corresponding to MLE estimates of hyperparameters
-        if self.noise:
-            self.kernel.kernel_parameter = self.hyperparameters[:-2]
-            sigma = self.hyperparameters[-2]
-            self.K = (
-                sigma**2 * self.kernel.calculate_kernel_matrix(x=s_, s=s_)
-                + np.eye(nsamples) * (self.hyperparameters[-1]) ** 2
-            )
-        else:
-            self.kernel.kernel_parameter = self.hyperparameters[:-1]
-            sigma = self.hyperparameters[-1]
-            self.K = sigma**2 * self.kernel.calculate_kernel_matrix(x=s_, s=s_)
-
-        self.cc = cholesky(self.K + 1e-10 * np.eye(nsamples), lower=True)
-        self.alpha_ = cho_solve((self.cc, True), y_)
-
-        if self.regression_model is not None:
-            # Compute the regression coefficient (solving this linear equation: F * beta = Y)
-            # Eq: 3.8, DACE
-            f_dash = np.linalg.solve(self.cc, self.F)
-            y_dash = np.linalg.solve(self.cc, y_)
-            q_, g_ = np.linalg.qr(f_dash)  # Eq: 3.11, DACE
-            # Check if F is a full rank matrix
-            if np.linalg.matrix_rank(g_) != min(np.size(self.F, 0), np.size(self.F, 1)):
-                raise NotImplementedError(
-                    "Chosen regression functions are not sufficiently linearly independent"
-                )
-            # Design parameters (beta: regression coefficient)
-            self.beta = np.linalg.solve(g_, np.matmul(np.transpose(q_), y_dash))
-            self.mu = np.einsum("ij,jk->ik", self.F, self.beta)
-            self.alpha_ = cho_solve((self.cc, True), y_ - self.mu)
+        # Keep the factorization for the MLE hyperparameters. predict uses it.
+        self.K, self.cc, self.beta, self.mu, self.alpha_ = self._solve(
+            self.kernel, self.hyperparameters, self.noise, s_, y_, self.F
+        )
+        kernel_parameters, _, _ = self._split(self.hyperparameters, self.noise)
+        self.kernel.kernel_parameter = kernel_parameters
 
         self.logger.info("UQpy: gpr fit complete.")
 
@@ -270,9 +243,15 @@ class GaussianProcessRegression(Surrogate):
         This method evaluates the regression and correlation model at new sample points. Then, it predicts the function
         value and standard deviation.
 
+        The prediction and the standard deviation have the shape :code:`(m, p)`, with :math:`m` the number of points and
+        :math:`p` the output dimension, that is the number of columns in the training values. The input dimension has
+        no effect on the shape.
+
         :param points: Points at which to predict the model response.
         :param return_std: Indicator to estimate standard deviation.
-        :param hyperparameters: Hyperparameters for correlation model.
+        :param hyperparameters: Hyperparameters for correlation model. If :any:`None`, the method uses the
+         hyperparameters from :meth:`fit` and the stored factorization. The constraints of the MLE problem use other
+         hyperparameters.
         :return: Predicted values at the new points, Standard deviation of predicted values at the new points
         """
         x_ = np.atleast_2d(points)
@@ -286,79 +265,39 @@ class GaussianProcessRegression(Surrogate):
 
         if hyperparameters is None:
             hyperparameters = self.hyperparameters
-
-        noise_std = 0
-        kernelparameters = hyperparameters
-        if self.noise:
-            kernelparameters = hyperparameters[:-1]
-            noise_std = hyperparameters[-1]
-
-        if hyperparameters is not None:
-            # This is used for MLE constraints, if constraints call 'predict' method.
-            self.kernel.kernel_parameter = kernelparameters[:-1]
-            if kernelparameters is not None:
-                sigma = kernelparameters[-1]
-            else:
-                raise ValueError("kernelparameters is None")
-            K = sigma**2 * self.kernel.calculate_kernel_matrix(x=s_, s=s_) + np.eye(
-                self.samples.shape[0]
-            ) * (noise_std**2)
-            cc = np.linalg.cholesky(K + 1e-10 * np.eye(self.samples.shape[0]))
-            mu = 0
-            if self.regression_model is not None:
-                f_dash = np.linalg.solve(cc, self.F)
-                y_dash = np.linalg.solve(cc, y_)
-                q_, g_ = np.linalg.qr(f_dash)  # Eq: 3.11, DACE
-                # Check if F is a full rank matrix
-                if np.linalg.matrix_rank(g_) != min(
-                    np.size(self.F, 0), np.size(self.F, 1)
-                ):
-                    raise NotImplementedError(
-                        "Chosen regression functions are not sufficiently linearly independent"
-                    )
-                # Design parameters (beta: regression coefficient)
-                beta = np.linalg.solve(g_, np.matmul(np.transpose(q_), y_dash))
-                mu = np.einsum("ij,jk->ik", self.F, beta)
-            alpha_ = cho_solve((cc, True), y_ - mu)
+            cc, beta, alpha_ = self.cc, self.beta, self.alpha_
         else:
-            cc, alpha_ = self.cc, self.alpha_
+            hyperparameters = np.asarray(hyperparameters, dtype=float)
+            _, cc, beta, _, alpha_ = self._solve(
+                self.kernel, hyperparameters, self.noise, s_, y_, self.F
+            )
 
-        mu1 = 0
+        kernel_parameters, sigma, _ = self._split(hyperparameters, self.noise)
+        k = self._scaled_kernel_matrix(self.kernel, kernel_parameters, sigma, x_, s_)
+        y = k @ alpha_
         if self.regression_model is not None:
-            fx = self.regression_model.r(x_)
-            if self.beta is None:
-                mu1 = np.einsum("ij,jk->ik", fx, beta)
-            else:
-                mu1 = np.einsum("ij,jk->ik", fx, self.beta)
-
-        if kernelparameters is not None:
-            self.kernel.kernel_parameter = kernelparameters[:-1]
-            sigma = kernelparameters[-1]
-
-        k = sigma**2 * self.kernel.calculate_kernel_matrix(x=x_, s=s_)
-        y = mu1 + k @ alpha_
+            y = y + np.einsum("ij,jk->ik", self.regression_model.r(x_), beta)
         if self.normalize:
             y = self.value_mean + y * self.value_std
-        if x_.shape[1] == 1:
-            y = y.flatten()
+        output_dim = y.shape[1]
 
         if return_std:
-            self.kernel.kernel_parameter = kernelparameters[:-1]
-            sigma = kernelparameters[-1]
-            k1 = sigma**2 * self.kernel.calculate_kernel_matrix(x=x_, s=x_)
+            k1 = self._scaled_kernel_matrix(
+                self.kernel, kernel_parameters, sigma, x_, x_
+            )
             var = (k1 - k @ cho_solve((cc, True), k.T)).diagonal()
-            mse = np.sqrt(var)
+            # All outputs have the same variance before normalization.
+            mse = np.repeat(np.sqrt(var)[:, None], output_dim, axis=1)
             if self.normalize:
                 mse = self.value_std * mse
-            if x_.shape[1] == 1:
-                mse = mse.flatten()
             return y, mse
-        else:
-            return y
+        return y
 
     @staticmethod
     def log_likelihood(p0, k_, s, y, ind_noise, fx_):
         """
+        Compute the negative log-likelihood. Each column of :code:`y` is an independent output. All outputs use the
+        same hyperparameters, thus the result is the sum over the outputs.
 
         :param p0: An 1-D numpy array of hyperparameters, that are identified through MLE. The last two elements are
                    process variance and data noise, rest of the elements are length scale along each input dimension.
@@ -367,39 +306,85 @@ class GaussianProcessRegression(Surrogate):
         :param y: Output training data
         :param ind_noise: Boolean flag to indicate the noisy output
         :param fx_: Basis function evaluated at training points
-        :return:
+        :return: Negative log-likelihood. The value is :code:`numpy.inf` if the covariance matrix is not positive
+         definite.
         """
-        # Return the log-likelihood function and it's gradient. Gradient is calculated using Central Difference
         m = s.shape[0]
-
-        if ind_noise:
-            k_.kernel_parameter = 10 ** p0[:-2]
-            sigma = 10 ** p0[-2]
-            k__ = (
-                sigma**2 * k_.calculate_kernel_matrix(x=s, s=s)
-                + np.eye(m) * (10 ** p0[-1]) ** 2
+        y = np.reshape(y, (m, -1))
+        output_dim = y.shape[1]
+        # The optimizer must go away from hyperparameters that give inf.
+        # A finite difference gradient near an inf value can give NaN hyperparameters.
+        p0 = np.asarray(p0, dtype=float)
+        if not np.all(np.isfinite(p0)):
+            return np.inf
+        try:
+            _, cc, _, mu, alpha_ = GaussianProcessRegression._solve(
+                k_, 10**p0, ind_noise, s, y, fx_
             )
-        else:
-            k_.kernel_parameter = 10 ** p0[:-1]
-            sigma = 10 ** p0[-1]
-            k__ = sigma**2 * k_.calculate_kernel_matrix(x=s, s=s)
-        cc = cholesky(k__ + 1e-10 * np.eye(m), lower=True)
+        except np.linalg.LinAlgError:
+            return np.inf
 
-        mu = 0
-        if fx_ is not None:
-            f_dash = np.linalg.solve(cc, fx_)
-            y_dash = np.linalg.solve(cc, y)
-            q_, g_ = np.linalg.qr(f_dash)  # Eq: 3.11, DACE
-            # Check if F is a full rank matrix
-            if np.linalg.matrix_rank(g_) != min(np.size(fx_, 0), np.size(fx_, 1)):
-                raise NotImplementedError(
-                    "Chosen regression functions are not sufficiently linearly independent"
-                )
-            # Design parameters (beta: regression coefficient)
-            beta = np.linalg.solve(g_, np.matmul(np.transpose(q_), y_dash))
-            mu = np.einsum("ij,jk->ik", fx_, beta)
+        term1 = np.sum((y - mu) * alpha_)
+        term2 = 2 * output_dim * np.sum(np.log(np.abs(np.diag(cc))))
 
-        term1 = (y - mu).T @ (cho_solve((cc, True), y - mu))
-        term2 = 2 * np.sum(np.log(np.abs(np.diag(cc))))
+        return 0.5 * (term1 + term2 + output_dim * m * np.log(2 * np.pi))
 
-        return 0.5 * (term1 + term2 + m * np.log(2 * np.pi))[0, 0]
+    @staticmethod
+    def _split(hyperparameters, noise):
+        """Return the kernel parameters, the process standard deviation and the noise standard deviation."""
+        if noise:
+            return hyperparameters[:-2], hyperparameters[-2], hyperparameters[-1]
+        return hyperparameters[:-1], hyperparameters[-1], 0.0
+
+    @staticmethod
+    def _scaled_kernel_matrix(kernel, kernel_parameters, sigma, x, s):
+        """Return :code:`sigma**2 * k(x, s)`. The kernel parameter of the kernel does not change."""
+        previous = kernel.kernel_parameter
+        kernel.kernel_parameter = kernel_parameters
+        try:
+            return sigma**2 * kernel.calculate_kernel_matrix(x=x, s=s)
+        finally:
+            kernel.kernel_parameter = previous
+
+    @staticmethod
+    def _regression_coefficients(cc, f, y):
+        """
+        Return the regression coefficients beta (Eq. 3.8 and 3.11, DACE).
+
+        The coefficients are the generalized least squares fit of Lophaven, Nielsen and Søndergaard, *DACE: A Matlab
+        Kriging Toolbox* (2002), computed from a QR factorization of the whitened regression matrix.
+        """
+        f_dash = np.linalg.solve(cc, f)
+        y_dash = np.linalg.solve(cc, y)
+        q_, g_ = np.linalg.qr(f_dash)
+        # Check if F is a full rank matrix
+        if np.linalg.matrix_rank(g_) != min(np.size(f, 0), np.size(f, 1)):
+            raise NotImplementedError(
+                "Chosen regression functions are not sufficiently linearly independent"
+            )
+        return np.linalg.solve(g_, np.matmul(np.transpose(q_), y_dash))
+
+    @staticmethod
+    def _solve(kernel, hyperparameters, noise, s, y, f):
+        """
+        Factorize the covariance matrix of the training points for one set of hyperparameters.
+
+        :return: Covariance matrix K, its lower Cholesky factor, regression coefficients beta (or :any:`None`),
+         regression mean, and :code:`alpha = K^-1 (y - mean)`.
+        :raises numpy.linalg.LinAlgError: If K is not positive definite.
+        """
+        kernel_parameters, sigma, noise_std = GaussianProcessRegression._split(
+            hyperparameters, noise
+        )
+        n = s.shape[0]
+        k = GaussianProcessRegression._scaled_kernel_matrix(
+            kernel, kernel_parameters, sigma, s, s
+        ) + np.eye(n) * (noise_std**2)
+        cc = cholesky(k + 1e-10 * np.eye(n), lower=True)
+
+        beta, mu = None, 0
+        if f is not None:
+            beta = GaussianProcessRegression._regression_coefficients(cc, f, y)
+            mu = np.einsum("ij,jk->ik", f, beta)
+        alpha_ = cho_solve((cc, True), y - mu)
+        return k, cc, beta, mu, alpha_
