@@ -1,5 +1,3 @@
-import importlib
-
 import numpy as np
 import pytest
 
@@ -17,12 +15,6 @@ from UQpy.surrogates.gaussian_process import (
     LinearRegression,
 )
 from UQpy.utilities.kernels.euclidean_kernels import RBF
-
-# The package exports a class with the same name as this module. Thus a plain import
-# gives the class, not the module.
-gpr_module = importlib.import_module(
-    "UQpy.surrogates.gaussian_process.GaussianProcessRegression"
-)
 
 
 def fixed_model(config, datasets):
@@ -178,19 +170,20 @@ def test_multi_output_columns_match_single_output(data, normalize, datasets):
 
 # Regression test: predict factorized K again on each call.
 def test_predict_uses_cached_factorization(fitted_rbf, monkeypatch):
+    """_solve factorizes K. predict without explicit hyperparameters must not call it."""
     calls = []
+    original = GaussianProcessRegression._solve
 
-    def spy(function):
-        def wrapper(*args, **kwargs):
-            calls.append(function.__name__)
-            return function(*args, **kwargs)
+    def spy(*args, **kwargs):
+        calls.append(1)
+        return original(*args, **kwargs)
 
-        return wrapper
-
-    monkeypatch.setattr(gpr_module, "cholesky", spy(gpr_module.cholesky))
-    monkeypatch.setattr(np.linalg, "cholesky", spy(np.linalg.cholesky))
+    monkeypatch.setattr(GaussianProcessRegression, "_solve", staticmethod(spy))
     fitted_rbf.predict(np.array([[1.0], [2.0]]), return_std=True)
     assert calls == []
+    # With explicit hyperparameters, predict must factorize K again.
+    fitted_rbf.predict(np.array([[1.0]]), hyperparameters=np.array([0.5, 1.0]))
+    assert calls == [1]
 
 
 # Regression test: the call changed the kernel parameter.
