@@ -10,6 +10,7 @@ from UQpy.surrogates.gaussian_process import (
     QuadraticRegression,
 )
 from UQpy.utilities.kernels.euclidean_kernels import RBF, Matern
+from UQpy.utilities.kernels.euclidean_kernels import TorchMatern, TorchRBF
 
 
 NU_VALUES = {
@@ -103,6 +104,11 @@ def predict_theta(data, noise):
 def make_kernel(name):
     nu = NU_VALUES[name]
     return RBF() if nu is None else Matern(nu=nu)
+
+
+def make_torch_kernel(name):
+    nu = NU_VALUES[name]
+    return TorchRBF() if nu is None else TorchMatern(nu=nu)
 
 
 def parse_config(config):
