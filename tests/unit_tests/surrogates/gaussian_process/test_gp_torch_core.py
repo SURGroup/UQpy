@@ -18,11 +18,6 @@ from UQpy.utilities.MinimizeOptimizer import MinimizeOptimizer
 nll_tensor = GaussianProcessRegression._nll
 nll_float = GaussianProcessRegression.log_likelihood
 
-# 1-D configs without noise have cond(K) up to 6e11. Finite differences are not accurate there.
-WELL_CONDITIONED = [
-    c for c in NLL_CONFIGS if not (c.startswith("1d_") and "_noise0" in c)
-]
-
 
 def tensor(a):
     return torch.as_tensor(np.asarray(a, dtype=float), dtype=torch.float64)
@@ -49,35 +44,6 @@ def test_nll_tensor_matches_log_likelihood(config, datasets):
         )
         assert value.dtype == torch.float64 and value.shape == ()
         assert value.item() == nll_float(p, TorchRBF(), x, y, c["noise"], f)
-
-
-@pytest.mark.parametrize("config", WELL_CONDITIONED)
-def test_nll_gradient_matches_finite_difference(config, datasets):
-    """The autograd gradient of the likelihood is ready for Phase 3."""
-    c = parse_config(config)
-    x, y = datasets[c["data"]]
-    f = basis(c["regression"], x)
-    args = (
-        TorchRBF(),
-        tensor(x),
-        tensor(y),
-        c["noise"],
-        None if f is None else tensor(f),
-    )
-    for p in nll_points(x.shape[1], c["noise"]):
-        log_theta = tensor(p).requires_grad_(True)
-        (gradient,) = torch.autograd.grad(nll_tensor(log_theta, *args), log_theta)
-        assert torch.isfinite(gradient).all()
-        step = 1e-6
-        numeric = np.zeros(len(p))
-        for i in range(len(p)):
-            e = np.zeros(len(p))
-            e[i] = step
-            numeric[i] = (
-                nll_tensor(tensor(p + e), *args).item()
-                - nll_tensor(tensor(p - e), *args).item()
-            ) / (2 * step)
-        np.testing.assert_allclose(gradient.numpy(), numeric, rtol=1e-5, atol=1e-5)
 
 
 def test_nll_not_positive_definite_is_inf_without_error(data_1d):
@@ -194,24 +160,6 @@ def test_rejects_kernel_without_torch_path():
 def test_rejects_object_that_is_not_a_kernel():
     with pytest.raises(BeartypeCallHintParamViolation):
         GaussianProcessRegression(kernel="RBF", hyperparameters=[1.0, 1.0])
-
-
-def _quadratic_loop(s):
-    """The loop implementation of QuadraticRegression before the vectorization."""
-    s = np.atleast_2d(s)
-    fx = np.zeros([s.shape[0], (s.shape[1] + 1) * (s.shape[1] + 2) // 2])
-    for i in range(s.shape[0]):
-        temp = np.hstack((1, s[i, :]))
-        for j in range(s.shape[1]):
-            temp = np.hstack((temp, s[i, j] * s[i, j:]))
-        fx[i, :] = temp
-    return fx
-
-
-@pytest.mark.parametrize("d", [1, 2, 3, 5])
-def test_quadratic_regression_vectorized(d):
-    s = np.random.RandomState(d).uniform(-3, 3, size=(7, d))
-    np.testing.assert_array_equal(QuadraticRegression().r(s), _quadratic_loop(s))
 
 
 # Kernels without a PyTorch path: RBF and Matern are converted

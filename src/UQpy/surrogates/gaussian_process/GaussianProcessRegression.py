@@ -1,3 +1,4 @@
+import inspect
 import logging
 import math
 
@@ -11,12 +12,24 @@ from UQpy.utilities.ValidationTypes import RandomStateType
 from UQpy.utilities.kernels.baseclass.DifferentiableKernel import DifferentiableKernel
 from UQpy.utilities.kernels.baseclass.Kernel import Kernel
 from UQpy.utilities.kernels.euclidean_kernels import Matern, RBF, TorchMatern, TorchRBF
+from UQpy.utilities.MinimizeOptimizer import HESSIAN_METHODS
 from UQpy.surrogates.gaussian_process.constraints.baseclass.Constraints import (
     ConstraintsGPR,
 )
 
 # Value added to the diagonal of K before the Cholesky factorization.
 _JITTER = 1e-10
+
+
+def _accepts_call_options(optimizer):
+    """True if optimizer.optimize accepts bounds and constraints for one call."""
+    try:
+        parameters = inspect.signature(optimizer.optimize).parameters
+    except (TypeError, ValueError):
+        return False
+    return all(
+        name in parameters for name in ("bounds", "constraints", "constraint_arguments")
+    )
 
 
 def _differentiable(kernel) -> DifferentiableKernel:
@@ -118,7 +131,6 @@ class GaussianProcessRegression(Surrogate):
         self.random_state = process_random_state(random_state)
 
         if bounds is None:
-            # FminCobyla has no bounds attribute.
             optimizer_bounds = getattr(self.optimizer, "_bounds", None)
             if optimizer_bounds is None:
                 self._define_bounds()
@@ -247,27 +259,65 @@ class GaussianProcessRegression(Surrogate):
             )
             starting_point[0, :] = np.log10(self.hyperparameters)
 
+            method = str(getattr(self.optimizer, "method", "")).lower()
+            if method in HESSIAN_METHODS:
+                raise ValueError(
+                    f"UQpy: The optimizer method '{method}' requires a Hessian, which "
+                    "GaussianProcessRegression does not provide. Use L-BFGS-B, or "
+                    "trust-constr for constraints."
+                )
+            # Exact gradients (autograd) for methods and kernels that support them.
+            supports_jacobian = getattr(self.optimizer, "supports_jacobian", None)
+            optimizer_wants_jac = (
+                bool(supports_jacobian()) if supports_jacobian else False
+            )
+            kernel_supports_grad = kernel.differentiable_order is not None
+            self.jac = optimizer_wants_jac and kernel_supports_grad
+            if optimizer_wants_jac and not kernel_supports_grad:
+                self.logger.warning(
+                    "UQpy: Kernel %s does not support exact gradients; falling back to finite differences.",
+                    type(self.kernel).__name__,
+                )
+            function = (
+                GaussianProcessRegression.log_likelihood_and_gradient
+                if self.jac
+                else GaussianProcessRegression.log_likelihood
+            )
+
+            log_bounds = [[np.log10(xy[0]), np.log10(xy[1])] for xy in self.bounds]
+            constraints, constraint_arguments = None, None
             if self.optimize_constraints is not None:
-                cons = self.optimize_constraints.define_arguments(
+                constraints = self.optimize_constraints.define_arguments(
                     self.samples, self.values, self.predict
                 )
-                self.optimizer.apply_constraints(constraints=cons)
-                self.optimizer.apply_constraints_argument(
-                    self.optimize_constraints.constraint_args
-                )
+                constraint_arguments = self.optimize_constraints.constraint_args
+
+            if _accepts_call_options(self.optimizer):
+                # Bounds and constraints for these calls only. The optimizer does not change.
+                call_options = {
+                    "bounds": log_bounds,
+                    "constraints": () if constraints is None else constraints,
+                    "constraint_arguments": constraint_arguments,
+                }
             else:
-                log_bounds = [[np.log10(xy[0]), np.log10(xy[1])] for xy in self.bounds]
-                self.optimizer.update_bounds(bounds=log_bounds)
+                # Other optimizers: the earlier interface, which stores the settings.
+                call_options = {}
+                if constraints is not None:
+                    self.optimizer.apply_constraints(constraints=constraints)
+                    self.optimizer.apply_constraints_argument(constraint_arguments)
+                else:
+                    self.optimizer.update_bounds(bounds=log_bounds)
 
             minimizer = np.zeros([self.optimizations_number, len(self.bounds)])
             fun_value = np.zeros([self.optimizations_number, 1])
 
             for i__ in range(self.optimizations_number):
                 p_ = self.optimizer.optimize(
-                    function=GaussianProcessRegression.log_likelihood,
+                    function=function,
                     initial_guess=starting_point[i__, :],
                     args=(kernel, s_, y_, self.noise, self._F),
                     jac=self.jac,
+                    **call_options,
                 )
 
                 if isinstance(p_, np.ndarray):
@@ -279,12 +329,13 @@ class GaussianProcessRegression(Surrogate):
                     minimizer[i__, :] = p_.x
                     fun_value[i__, 0] = p_.fun
 
-            if min(fun_value) == np.inf:
+            finite = np.isfinite(fun_value[:, 0])
+            if not finite.any():
                 raise NotImplementedError(
                     "Maximum likelihood estimator failed: Choose different starting point or "
                     "increase nopt"
                 )
-            t = np.argmin(fun_value)
+            t = int(np.argmin(np.where(finite, fun_value[:, 0], np.inf)))
             self.hyperparameters = 10 ** minimizer[t, :]
 
         # Keep the factorization for the MLE hyperparameters. predict uses it.
@@ -385,6 +436,32 @@ class GaussianProcessRegression(Surrogate):
                 _tensor(p0), k_, _tensor(s), _tensor(y), ind_noise, f
             )
             return float(value)
+
+    @staticmethod
+    def log_likelihood_and_gradient(p0, k_, s, y, ind_noise, fx_):
+        """
+        Compute the negative log-likelihood and its gradient with respect to :code:`p0` (autograd).
+
+        The arguments are the same as for :meth:`log_likelihood`.
+
+        :return: The negative log-likelihood (float) and its gradient (NumPy array). If the value is
+         :code:`numpy.inf`, the gradient is zero.
+        """
+        f = None if fx_ is None else _tensor(fx_)
+        log_theta = (
+            torch.as_tensor(np.asarray(p0, dtype=float), dtype=torch.float64)
+            .clone()
+            .requires_grad_(True)
+        )
+        value = GaussianProcessRegression._nll(
+            log_theta, k_, _tensor(s), _tensor(y), ind_noise, f
+        )
+        if not bool(torch.isfinite(value)):
+            return math.inf, np.zeros(log_theta.shape[0])
+        (gradient,) = torch.autograd.grad(value, log_theta)
+        if not bool(torch.isfinite(gradient).all()):
+            return math.inf, np.zeros(log_theta.shape[0])
+        return float(value.detach()), gradient.numpy()
 
     @staticmethod
     def _nll(log_theta, kernel, s, y, noise, f):

@@ -118,10 +118,12 @@ def test_hyperparameters_length(theta, noise, data_1d):
 def test_cobyla_without_constraints(data_1d):
     x, y = data_1d
     start = [2.852, 2.959, 0.001]
+    with pytest.warns(DeprecationWarning, match="FminCobyla is deprecated"):
+        optimizer = FminCobyla()
     gp = GaussianProcessRegression(
         kernel=RBF(),
         hyperparameters=start,
-        optimizer=FminCobyla(),
+        optimizer=optimizer,
         noise=True,
         random_state=1,
     )

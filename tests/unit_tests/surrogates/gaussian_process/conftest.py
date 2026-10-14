@@ -49,6 +49,12 @@ def fitted_rbf(data_1d):
 # of the previous model.
 
 
+def _fmincobyla():
+    """FminCobyla is deprecated, but it must keep working. The old test_gpr.py used it."""
+    with pytest.warns(DeprecationWarning, match="FminCobyla is deprecated"):
+        return FminCobyla()
+
+
 @pytest.fixture(scope="module")
 def gpr2(data_1d):
     x, y = data_1d
@@ -79,7 +85,7 @@ def gpr3(data_1d, nonnegative):
         kernel=RBF(),
         hyperparameters=[2.852, 2.959],
         random_state=1,
-        optimizer=FminCobyla(),
+        optimizer=_fmincobyla(),
         optimize_constraints=nonnegative,
         bounds=[[0.1, 5], [0.1, 3]],
     )
