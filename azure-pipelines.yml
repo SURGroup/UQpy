@@ -100,20 +100,20 @@ jobs:
 
     - script: |
         pip install build
-        echo "$(GitVersion.SemVer)" > VERSION
+        echo "$(GitVersion_MajorMinorPatch)" > VERSION
         python -m build
       displayName: Artifact creation
-      condition: eq(variables['Build.SourceBranch'], 'refs/heads/main')
+      condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
 
     - task: CopyFiles@2
-      condition: eq(variables['Build.SourceBranch'], 'refs/heads/main')
+      condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
       inputs:
         SourceFolder: 'dist'
         Contents: '**'
         TargetFolder: '$(Build.ArtifactStagingDirectory)'
 
     - task: PublishPipelineArtifact@1
-      condition: eq(variables['Build.SourceBranch'], 'refs/heads/main')
+      condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
       inputs:
         PathtoPublish: '$(Build.ArtifactStagingDirectory)'
         ArtifactName: 'dist'
@@ -122,20 +122,20 @@ jobs:
     - script: |
         twine upload --non-interactive dist/*
       displayName: Upload to PyPi
-      condition: eq(variables['Build.SourceBranch'], 'refs/heads/main')
+      condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
       env:
         TWINE_USERNAME: $(TESTPYPIU)
         TWINE_PASSWORD: $(TESTPYPIP)
 
     - task: GitHubRelease@1
-      condition: eq(variables['Build.SourceBranch'], 'refs/heads/main')
+      condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
       inputs:
         gitHubConnection: 'GitHub_OAuth'
         repositoryName: '$(Build.Repository.Name)'
         action: 'create'
         target: '$(Build.SourceVersion)'
         tagSource: 'userSpecifiedTag'
-        tag: 'v$(GitVersion.SemVer)'
+        tag: 'v$(GitVersion_MajorMinorPatch)'
         changeLogCompareToRelease: 'lastFullRelease'
         changeLogType: 'commitBased'
 
@@ -168,7 +168,7 @@ jobs:
         command: 'login'
 
     - powershell: |
-          echo "Current version: $(GitVersion.SemVer)"
+          echo "Current version: $(GitVersion_MajorMinorPatch)"
       displayName: Shows currently compiling version
       condition: eq(variables['Build.SourceBranch'], 'refs/heads/main')
 
@@ -180,7 +180,7 @@ jobs:
         command: 'buildAndPush'
         repository: 'surgroup/uqpy'
         Dockerfile: 'Dockerfile'
-        tags: '$(GitVersion.SemVer)'
+        tags: '$(GitVersion_MajorMinorPatch)'
 
     - task: Docker@2
       displayName: Logout from Dockerhub
