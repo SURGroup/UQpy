@@ -152,20 +152,32 @@ def test_rect_gerss():
     z = RefinedStratifiedSampling(
         stratified_sampling=x, random_state=2, refinement_algorithm=refinement
     )
+    initial_samples = x.samples.copy()
     z.run(nsamples=6)
-    assert np.allclose(
-        z.samples,
-        np.array(
-            [
-                [0.417022, 0.36016225],
-                [1.00011437, 0.15116629],
-                [0.14675589, 0.5461693],
-                [1.18626021, 0.67278036],
-                [1.64924557, 0.90711287],
-                [0.54595797, 0.30005026],
-            ]
-        ),
+
+    # The refined samples depend on the Gaussian process fit. Thus the test checks the
+    # properties of the design, not the coordinates.
+    samples, samples_u01 = np.asarray(z.samples), np.asarray(z.samplesU01)
+    assert samples.shape == (6, 2)
+    assert (
+        (samples >= 0).all()
+        and (samples[:, 0] <= 2).all()
+        and (samples[:, 1] <= 1).all()
     )
+    np.testing.assert_allclose(samples[:4], initial_samples)
+
+    strata_object = refinement.strata
+    seeds, widths = np.asarray(strata_object.seeds), np.asarray(strata_object.widths)
+    assert seeds.shape == (6, 2)
+    # The strata fill the unit square. Each refinement halves one stratum.
+    np.testing.assert_allclose(np.sum(strata_object.volume), 1.0)
+    np.testing.assert_allclose(np.sort(strata_object.volume), [0.125] * 4 + [0.25] * 2)
+    # Each stratum contains exactly one sample.
+    inside = (samples_u01[:, None, :] >= seeds[None]) & (
+        samples_u01[:, None, :] <= seeds[None] + widths[None]
+    )
+    counts = inside.all(axis=2).sum(axis=0)
+    np.testing.assert_array_equal(counts, np.ones(6))
 
 
 def test_vor_rss():

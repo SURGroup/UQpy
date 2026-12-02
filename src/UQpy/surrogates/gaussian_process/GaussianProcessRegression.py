@@ -1,16 +1,59 @@
+import inspect
 import logging
-import numpy as np
-from scipy.linalg import cholesky, cho_solve
+import math
 
+import numpy as np
+import torch
 from beartype import beartype
 
 from UQpy.utilities.Utilities import process_random_state
 from UQpy.surrogates.baseclass.Surrogate import Surrogate
 from UQpy.utilities.ValidationTypes import RandomStateType
+from UQpy.utilities.kernels.baseclass.DifferentiableKernel import DifferentiableKernel
 from UQpy.utilities.kernels.baseclass.Kernel import Kernel
+from UQpy.utilities.kernels.euclidean_kernels import Matern, RBF, TorchMatern, TorchRBF
+from UQpy.utilities.MinimizeOptimizer import HESSIAN_METHODS
 from UQpy.surrogates.gaussian_process.constraints.baseclass.Constraints import (
     ConstraintsGPR,
 )
+
+# Value added to the diagonal of K before the Cholesky factorization.
+_JITTER = 1e-10
+
+
+def _accepts_call_options(optimizer):
+    """True if optimizer.optimize accepts bounds and constraints for one call."""
+    try:
+        parameters = inspect.signature(optimizer.optimize).parameters
+    except (TypeError, ValueError):
+        return False
+    return all(
+        name in parameters for name in ("bounds", "constraints", "constraint_arguments")
+    )
+
+
+def _differentiable(kernel) -> DifferentiableKernel:
+    """
+    Return the kernel with a PyTorch path. An :class:`.RBF` or :class:`.Matern` becomes a :class:`.TorchRBF` or
+    :class:`.TorchMatern` with the same parameters. The given kernel does not change.
+    """
+    if isinstance(kernel, DifferentiableKernel):
+        return kernel
+    if type(kernel) is RBF:
+        return TorchRBF(kernel.kernel_parameter)
+    if type(kernel) is Matern:
+        return TorchMatern(kernel.kernel_parameter, nu=kernel.nu)
+    raise TypeError(
+        f"UQpy: GaussianProcessRegression needs a DifferentiableKernel, for example TorchRBF or TorchMatern, "
+        f"not {type(kernel).__name__}."
+    )
+
+
+def _tensor(array):
+    """Return a float64 CPU tensor. NumPy float64 arrays share their memory."""
+    if isinstance(array, torch.Tensor):
+        return array
+    return torch.as_tensor(np.asarray(array, dtype=float), dtype=torch.float64)
 
 
 class GaussianProcessRegression(Surrogate):
@@ -32,8 +75,11 @@ class GaussianProcessRegression(Surrogate):
         GaussianProcessRegressor an Gaussian process regression-based surrogate model to predict the model output at
         new sample points.
 
-        :param kernel: `kernel` specifies and evaluates the kernel.
-         Built-in options: RBF
+        :param kernel: `kernel` specifies and evaluates the kernel. The GP needs a kernel with a PyTorch path, that is
+         a :class:`.DifferentiableKernel`, for example :class:`.TorchRBF` or :class:`.TorchMatern`. An :class:`.RBF`
+         or :class:`.Matern` is also accepted: the GP then uses a :class:`.TorchRBF` or :class:`.TorchMatern` with the
+         same parameters. Other kernels raise a :class:`TypeError`. After :meth:`fit`, the kernel's
+         `kernel_parameter` holds the fitted kernel hyperparameters.
         :param hyperparameters: List or array of initial values for the kernel hyperparameters/scale parameters. This
          input attribute defines the dimension of input training point, thus its length/shape should be equal to the
          input dimension plus one (d+1), this list/array includes 'd' length scale and process standard deviation. In
@@ -60,6 +106,8 @@ class GaussianProcessRegression(Surrogate):
          object itself can be passed directly.
         """
         self.regression_model = regression_model
+        # Raise now if the kernel has no PyTorch path and is not an RBF or Matern.
+        _differentiable(kernel)
         self.kernel = kernel
         self.hyperparameters = np.array(hyperparameters)
         self.bounds = bounds
@@ -69,40 +117,67 @@ class GaussianProcessRegression(Surrogate):
         self.normalize = normalize
         self.noise = noise
         self.logger = logging.getLogger(__name__)
-        self.random_state = random_state
 
         # Variables are used outside the __init__
         self.samples = None
         self.values = None
         self.sample_mean, self.sample_std = None, None
         self.value_mean, self.value_std = None, None
-        self.rmodel, self.cmodel = None, None
-        self.beta = None
-        """Regression coefficients."""
-        self.gamma = None
-        self.err_var = None
-        """Variance of the Gaussian random process."""
-        self.F_dash = None
-        self.C_inv = None
-        """Inverse Cholesky decomposition of the correlation matrix."""
-        self.G = None
-        self.F, self.K = None, None
-        self.cc, self.alpha_ = None, None
+        self.K = None
         self.mu = 0
-
-        if bounds is None:
-            if isinstance(self.optimizer, type(None)) or isinstance(
-                self.optimizer._bounds, type(None)
-            ):
-                self._define_bounds()
-            else:
-                self.bounds = self.optimizer._bounds
-
-        self.jac = False
+        # PyTorch core: the regression basis and the factorization from fit.
+        self._F = None
+        self._L, self._alpha, self._beta = None, None, None
         self.random_state = process_random_state(random_state)
 
+        if bounds is None:
+            optimizer_bounds = getattr(self.optimizer, "_bounds", None)
+            if optimizer_bounds is None:
+                self._define_bounds()
+            else:
+                self.bounds = optimizer_bounds
+
+        self.jac = False
+
+    @property
+    def beta(self):
+        """Regression coefficients."""
+        return None if self._beta is None else self._beta.numpy()
+
+    @property
+    def F(self):
+        """Regression basis at the training points."""
+        return None if self._F is None else self._F.numpy()
+
+    @property
+    def cc(self):
+        """Lower Cholesky factor of the covariance matrix of the training points."""
+        return None if self._L is None else self._L.numpy()
+
+    @property
+    def alpha_(self):
+        """The solution of :code:`K alpha = y - mu`."""
+        return None if self._alpha is None else self._alpha.numpy()
+
+    def _training_data(self):
+        """
+        The training data as the kernel sees it, normalized with the statistics from :meth:`fit` if :code:`normalize`
+        is set. Tensors of shape :code:`(n, d)` and :code:`(n, p)`. They are not stored: :code:`samples`,
+        :code:`values` and the statistics hold the same information.
+        """
+        s, y = self.samples, self.values
+        if self.normalize:
+            s = (s - self.sample_mean) / self.sample_std
+            y = (y - self.value_mean) / self.value_std
+        return _tensor(s), _tensor(y)
+
+    @property
+    def _torch_kernel(self) -> DifferentiableKernel:
+        """The kernel with a PyTorch path, used for all computations. :py:attr:`kernel` stays as given."""
+        return _differentiable(self.kernel)
+
     def _define_bounds(self):
-        bounds_ = [[10**-3, 10**3]] * self.hyperparameters.shape[0]
+        bounds_ = [[10**-3, 10**3] for _ in range(self.hyperparameters.shape[0])]
         if self.noise:
             bounds_[-1] = [10**-10, 10**-1]
         self.bounds = bounds_
@@ -128,8 +203,8 @@ class GaussianProcessRegression(Surrogate):
         :param optimizations_number: number of optimization iterations
         :param hyperparameters: List or array of initial values for the kernel hyperparameters/scale parameters.
 
-        The :meth:`fit` method has no returns, although it creates the `beta`, `err_var` and `C_inv` attributes of the
-        :class:`.GaussianProcessRegressor` class.
+        The :meth:`fit` method has no returns, although it creates the `beta`, `cc` and `alpha_` attributes of the
+        :class:`.GaussianProcessRegression` class.
         """
         self.logger.info("UQpy: Running gpr.fit")
 
@@ -143,14 +218,11 @@ class GaussianProcessRegression(Surrogate):
         nsamples, input_dim = self.samples.shape
         output_dim = int(np.size(values) / nsamples)
 
-        # Verify the length of hyperparameters and input dimension
-        if self.noise:
-            if self.hyperparameters.shape[0] != input_dim + 2:
-                raise RuntimeError(
-                    "UQpy: The length/shape of attribute 'hyperparameter' and input dimension are not "
-                    "consistent."
-                )
-        elif self.hyperparameters.shape[0] != input_dim + 1:
+        # Verify the length of hyperparameters: kernel hyperparameters, sigma, and the noise
+        # standard deviation if noise is True.
+        kernel = self._torch_kernel
+        expected = kernel.hyperparameter_count(input_dim) + 1 + int(self.noise)
+        if self.hyperparameters.shape[0] != expected:
             raise RuntimeError(
                 "UQpy: The length/shape of attribute 'hyperparameter' and input dimension are not "
                 "consistent."
@@ -168,98 +240,114 @@ class GaussianProcessRegression(Surrogate):
                 np.mean(self.values, 0),
                 np.std(self.values, 0),
             )
-            s_ = (self.samples - self.sample_mean) / self.sample_std
-            y_ = (self.values - self.value_mean) / self.value_std
-        else:
-            s_ = self.samples
-            y_ = self.values
-
-        if self.regression_model is not None:
-            self.F = self.regression_model.r(s_)
+        s_, y_ = self._training_data()
+        self._F = (
+            None
+            if self.regression_model is None
+            else _tensor(self.regression_model.r(s_.numpy()))
+        )
+        if self._F is not None:
+            self._check_regression_basis(self._F)
 
         # Maximum Likelihood Estimation : Solving optimization problem to calculate hyperparameters
         if self.optimizer is not None:
-            # To ensure that cholesky of covariance matrix is computed again during optimization
-            self.alpha_ = None
             lb = [np.log10(xy[0]) for xy in self.bounds]
             ub = [np.log10(xy[1]) for xy in self.bounds]
 
-            starting_point = np.random.uniform(
+            starting_point = self.random_state.uniform(
                 low=lb, high=ub, size=(self.optimizations_number, len(self.bounds))
             )
             starting_point[0, :] = np.log10(self.hyperparameters)
 
+            method = str(getattr(self.optimizer, "method", "")).lower()
+            if method in HESSIAN_METHODS:
+                raise ValueError(
+                    f"UQpy: The optimizer method '{method}' requires a Hessian, which "
+                    "GaussianProcessRegression does not provide. Use L-BFGS-B, or "
+                    "trust-constr for constraints."
+                )
+            # Exact gradients (autograd) for methods and kernels that support them.
+            supports_jacobian = getattr(self.optimizer, "supports_jacobian", None)
+            optimizer_wants_jac = (
+                bool(supports_jacobian()) if supports_jacobian else False
+            )
+            kernel_supports_grad = kernel.differentiable_order is not None
+            self.jac = optimizer_wants_jac and kernel_supports_grad
+            if optimizer_wants_jac and not kernel_supports_grad:
+                self.logger.warning(
+                    "UQpy: Kernel %s does not support exact gradients; falling back to finite differences.",
+                    type(self.kernel).__name__,
+                )
+            function = (
+                GaussianProcessRegression.log_likelihood_and_gradient
+                if self.jac
+                else GaussianProcessRegression.log_likelihood
+            )
+
+            log_bounds = [[np.log10(xy[0]), np.log10(xy[1])] for xy in self.bounds]
+            constraints, constraint_arguments = None, None
             if self.optimize_constraints is not None:
-                cons = self.optimize_constraints.define_arguments(
+                constraints = self.optimize_constraints.define_arguments(
                     self.samples, self.values, self.predict
                 )
-                self.optimizer.apply_constraints(constraints=cons)
-                self.optimizer.apply_constraints_argument(
-                    self.optimize_constraints.constraint_args
-                )
+                constraint_arguments = self.optimize_constraints.constraint_args
+
+            if _accepts_call_options(self.optimizer):
+                # Bounds and constraints for these calls only. The optimizer does not change.
+                call_options = {
+                    "bounds": log_bounds,
+                    "constraints": () if constraints is None else constraints,
+                    "constraint_arguments": constraint_arguments,
+                }
             else:
-                log_bounds = [[np.log10(xy[0]), np.log10(xy[1])] for xy in self.bounds]
-                self.optimizer.update_bounds(bounds=log_bounds)
+                # Other optimizers: the earlier interface, which stores the settings.
+                call_options = {}
+                if constraints is not None:
+                    self.optimizer.apply_constraints(constraints=constraints)
+                    self.optimizer.apply_constraints_argument(constraint_arguments)
+                else:
+                    self.optimizer.update_bounds(bounds=log_bounds)
 
             minimizer = np.zeros([self.optimizations_number, len(self.bounds)])
             fun_value = np.zeros([self.optimizations_number, 1])
 
             for i__ in range(self.optimizations_number):
                 p_ = self.optimizer.optimize(
-                    function=GaussianProcessRegression.log_likelihood,
+                    function=function,
                     initial_guess=starting_point[i__, :],
-                    args=(self.kernel, s_, y_, self.noise, self.F),
+                    args=(kernel, s_, y_, self.noise, self._F),
                     jac=self.jac,
+                    **call_options,
                 )
 
                 if isinstance(p_, np.ndarray):
                     minimizer[i__, :] = p_
                     fun_value[i__, 0] = GaussianProcessRegression.log_likelihood(
-                        p_, self.kernel, s_, y_, self.noise, self.F
+                        p_, kernel, s_, y_, self.noise, self._F
                     )
                 else:
                     minimizer[i__, :] = p_.x
                     fun_value[i__, 0] = p_.fun
 
-            if min(fun_value) == np.inf:
+            finite = np.isfinite(fun_value[:, 0])
+            if not finite.any():
                 raise NotImplementedError(
                     "Maximum likelihood estimator failed: Choose different starting point or "
                     "increase nopt"
                 )
-            t = np.argmin(fun_value)
+            t = int(np.argmin(np.where(finite, fun_value[:, 0], np.inf)))
             self.hyperparameters = 10 ** minimizer[t, :]
 
-        # Updated Correlation matrix corresponding to MLE estimates of hyperparameters
-        if self.noise:
-            self.kernel.kernel_parameter = self.hyperparameters[:-2]
-            sigma = self.hyperparameters[-2]
-            self.K = (
-                sigma**2 * self.kernel.calculate_kernel_matrix(x=s_, s=s_)
-                + np.eye(nsamples) * (self.hyperparameters[-1]) ** 2
+        # Keep the factorization for the MLE hyperparameters. predict uses it.
+        with torch.no_grad():
+            k, self._L, self._beta, mu, self._alpha = self._solve(
+                kernel, _tensor(self.hyperparameters), self.noise, s_, y_, self._F
             )
-        else:
-            self.kernel.kernel_parameter = self.hyperparameters[:-1]
-            sigma = self.hyperparameters[-1]
-            self.K = sigma**2 * self.kernel.calculate_kernel_matrix(x=s_, s=s_)
-
-        self.cc = cholesky(self.K + 1e-10 * np.eye(nsamples), lower=True)
-        self.alpha_ = cho_solve((self.cc, True), y_)
-
-        if self.regression_model is not None:
-            # Compute the regression coefficient (solving this linear equation: F * beta = Y)
-            # Eq: 3.8, DACE
-            f_dash = np.linalg.solve(self.cc, self.F)
-            y_dash = np.linalg.solve(self.cc, y_)
-            q_, g_ = np.linalg.qr(f_dash)  # Eq: 3.11, DACE
-            # Check if F is a full rank matrix
-            if np.linalg.matrix_rank(g_) != min(np.size(self.F, 0), np.size(self.F, 1)):
-                raise NotImplementedError(
-                    "Chosen regression functions are not sufficiently linearly independent"
-                )
-            # Design parameters (beta: regression coefficient)
-            self.beta = np.linalg.solve(g_, np.matmul(np.transpose(q_), y_dash))
-            self.mu = np.einsum("ij,jk->ik", self.F, self.beta)
-            self.alpha_ = cho_solve((self.cc, True), y_ - self.mu)
+        self.K = k.numpy()
+        self.mu = mu if isinstance(mu, int) else mu.numpy()
+        # The only write to the kernel: the fitted kernel hyperparameters.
+        kernel_parameters, _, _ = self._split(self.hyperparameters, self.noise)
+        self.kernel.kernel_parameter = kernel_parameters
 
         self.logger.info("UQpy: gpr fit complete.")
 
@@ -270,95 +358,67 @@ class GaussianProcessRegression(Surrogate):
         This method evaluates the regression and correlation model at new sample points. Then, it predicts the function
         value and standard deviation.
 
+        The prediction and the standard deviation have the shape :code:`(m, p)`, with :math:`m` the number of points and
+        :math:`p` the output dimension, that is the number of columns in the training values. The input dimension has
+        no effect on the shape.
+
         :param points: Points at which to predict the model response.
         :param return_std: Indicator to estimate standard deviation.
-        :param hyperparameters: Hyperparameters for correlation model.
+        :param hyperparameters: Hyperparameters for correlation model. If :any:`None`, the method uses the
+         hyperparameters from :meth:`fit` and the stored factorization. The constraints of the MLE problem use other
+         hyperparameters.
         :return: Predicted values at the new points, Standard deviation of predicted values at the new points
         """
-        x_ = np.atleast_2d(points)
-        if self.normalize:
-            x_ = (x_ - self.sample_mean) / self.sample_std
-            s_ = (self.samples - self.sample_mean) / self.sample_std
-            y_ = (self.values - self.value_mean) / self.value_std
-        else:
-            s_ = self.samples
-            y_ = self.values
-
-        if hyperparameters is None:
-            hyperparameters = self.hyperparameters
-
-        noise_std = 0
-        kernelparameters = hyperparameters
-        if self.noise:
-            kernelparameters = hyperparameters[:-1]
-            noise_std = hyperparameters[-1]
-
-        if hyperparameters is not None:
-            # This is used for MLE constraints, if constraints call 'predict' method.
-            self.kernel.kernel_parameter = kernelparameters[:-1]
-            if kernelparameters is not None:
-                sigma = kernelparameters[-1]
-            else:
-                raise ValueError("kernelparameters is None")
-            K = sigma**2 * self.kernel.calculate_kernel_matrix(x=s_, s=s_) + np.eye(
-                self.samples.shape[0]
-            ) * (noise_std**2)
-            cc = np.linalg.cholesky(K + 1e-10 * np.eye(self.samples.shape[0]))
-            mu = 0
-            if self.regression_model is not None:
-                f_dash = np.linalg.solve(cc, self.F)
-                y_dash = np.linalg.solve(cc, y_)
-                q_, g_ = np.linalg.qr(f_dash)  # Eq: 3.11, DACE
-                # Check if F is a full rank matrix
-                if np.linalg.matrix_rank(g_) != min(
-                    np.size(self.F, 0), np.size(self.F, 1)
-                ):
-                    raise NotImplementedError(
-                        "Chosen regression functions are not sufficiently linearly independent"
-                    )
-                # Design parameters (beta: regression coefficient)
-                beta = np.linalg.solve(g_, np.matmul(np.transpose(q_), y_dash))
-                mu = np.einsum("ij,jk->ik", self.F, beta)
-            alpha_ = cho_solve((cc, True), y_ - mu)
-        else:
-            cc, alpha_ = self.cc, self.alpha_
-
-        mu1 = 0
-        if self.regression_model is not None:
-            fx = self.regression_model.r(x_)
-            if self.beta is None:
-                mu1 = np.einsum("ij,jk->ik", fx, beta)
-            else:
-                mu1 = np.einsum("ij,jk->ik", fx, self.beta)
-
-        if kernelparameters is not None:
-            self.kernel.kernel_parameter = kernelparameters[:-1]
-            sigma = kernelparameters[-1]
-
-        k = sigma**2 * self.kernel.calculate_kernel_matrix(x=x_, s=s_)
-        y = mu1 + k @ alpha_
-        if self.normalize:
-            y = self.value_mean + y * self.value_std
-        if x_.shape[1] == 1:
-            y = y.flatten()
-
-        if return_std:
-            self.kernel.kernel_parameter = kernelparameters[:-1]
-            sigma = kernelparameters[-1]
-            k1 = sigma**2 * self.kernel.calculate_kernel_matrix(x=x_, s=x_)
-            var = (k1 - k @ cho_solve((cc, True), k.T)).diagonal()
-            mse = np.sqrt(var)
+        with torch.no_grad():
+            x_ = np.atleast_2d(points)
             if self.normalize:
-                mse = self.value_std * mse
-            if x_.shape[1] == 1:
-                mse = mse.flatten()
-            return y, mse
-        else:
+                x_ = (x_ - self.sample_mean) / self.sample_std
+            x_t = _tensor(x_)
+
+            s, values = self._training_data()
+            kernel = self._torch_kernel
+            if hyperparameters is None:
+                theta = _tensor(self.hyperparameters)
+                L, beta, alpha = self._L, self._beta, self._alpha
+            else:
+                # Other hyperparameters, for example from the MLE constraints: new factorization.
+                theta = _tensor(hyperparameters)
+                _, L, beta, _, alpha = self._solve(
+                    kernel, theta, self.noise, s, values, self._F
+                )
+
+            kernel_parameters, sigma, _ = self._split(theta, self.noise)
+            k = sigma**2 * kernel.matrix(x_t, s, kernel_parameters)
+            y = k @ alpha
+            if self.regression_model is not None:
+                y = y + _tensor(self.regression_model.r(x_)) @ beta
+            y = y.numpy()
+            if self.normalize:
+                y = self.value_mean + y * self.value_std
+            output_dim = y.shape[1]
+
+            if return_std:
+                # var = sigma^2 k(x*, x*) - |L^-1 k(X, x*)|^2. The pointwise kernel call gives
+                # only the diagonal k(x*, x*), shape (m,), without the m x m matrix.
+                v = torch.linalg.solve_triangular(L, k.T, upper=False)
+                prior = sigma**2 * kernel(x_t, x_t, kernel_parameters)
+                # Rounding can make the variance slightly negative near the training points.
+                var = (prior - (v * v).sum(0)).clamp_min(0.0)
+                # All outputs have the same variance before normalization.
+                mse = np.repeat(torch.sqrt(var).numpy()[:, None], output_dim, axis=1)
+                if self.normalize:
+                    mse = self.value_std * mse
+                return y, mse
             return y
 
     @staticmethod
     def log_likelihood(p0, k_, s, y, ind_noise, fx_):
         """
+        Compute the negative log-likelihood. Each column of :code:`y` is an independent output. All outputs use the
+        same hyperparameters, thus the result is the sum over the outputs.
+
+        This is a NumPy wrapper of :meth:`_nll`, which computes the value as a differentiable tensor: the arguments are
+        converted to tensors and the result to a float, as SciPy optimizers need.
 
         :param p0: An 1-D numpy array of hyperparameters, that are identified through MLE. The last two elements are
                    process variance and data noise, rest of the elements are length scale along each input dimension.
@@ -367,39 +427,156 @@ class GaussianProcessRegression(Surrogate):
         :param y: Output training data
         :param ind_noise: Boolean flag to indicate the noisy output
         :param fx_: Basis function evaluated at training points
-        :return:
+        :return: Negative log-likelihood. The value is :code:`numpy.inf` if the covariance matrix is not positive
+         definite.
         """
-        # Return the log-likelihood function and it's gradient. Gradient is calculated using Central Difference
-        m = s.shape[0]
-
-        if ind_noise:
-            k_.kernel_parameter = 10 ** p0[:-2]
-            sigma = 10 ** p0[-2]
-            k__ = (
-                sigma**2 * k_.calculate_kernel_matrix(x=s, s=s)
-                + np.eye(m) * (10 ** p0[-1]) ** 2
+        with torch.no_grad():
+            f = None if fx_ is None else _tensor(fx_)
+            value = GaussianProcessRegression._nll(
+                _tensor(p0), k_, _tensor(s), _tensor(y), ind_noise, f
             )
-        else:
-            k_.kernel_parameter = 10 ** p0[:-1]
-            sigma = 10 ** p0[-1]
-            k__ = sigma**2 * k_.calculate_kernel_matrix(x=s, s=s)
-        cc = cholesky(k__ + 1e-10 * np.eye(m), lower=True)
+            return float(value)
 
-        mu = 0
-        if fx_ is not None:
-            f_dash = np.linalg.solve(cc, fx_)
-            y_dash = np.linalg.solve(cc, y)
-            q_, g_ = np.linalg.qr(f_dash)  # Eq: 3.11, DACE
-            # Check if F is a full rank matrix
-            if np.linalg.matrix_rank(g_) != min(np.size(fx_, 0), np.size(fx_, 1)):
+    @staticmethod
+    def log_likelihood_and_gradient(p0, k_, s, y, ind_noise, fx_):
+        """
+        Compute the negative log-likelihood and its gradient with respect to :code:`p0` (autograd).
+
+        The arguments are the same as for :meth:`log_likelihood`.
+
+        :return: The negative log-likelihood (float) and its gradient (NumPy array). If the value is
+         :code:`numpy.inf`, the gradient is zero.
+        """
+        f = None if fx_ is None else _tensor(fx_)
+        log_theta = (
+            torch.as_tensor(np.asarray(p0, dtype=float), dtype=torch.float64)
+            .clone()
+            .requires_grad_(True)
+        )
+        value = GaussianProcessRegression._nll(
+            log_theta, k_, _tensor(s), _tensor(y), ind_noise, f
+        )
+        if not bool(torch.isfinite(value)):
+            return math.inf, np.zeros(log_theta.shape[0])
+        (gradient,) = torch.autograd.grad(value, log_theta)
+        if not bool(torch.isfinite(gradient).all()):
+            return math.inf, np.zeros(log_theta.shape[0])
+        return float(value.detach()), gradient.numpy()
+
+    @staticmethod
+    def _nll(log_theta, kernel, s, y, noise, f):
+        """
+        Negative log-likelihood as a tensor. It is differentiable with respect to :code:`log_theta`.
+
+        :param log_theta: log10 of the hyperparameters.
+        :return: 0-d tensor. The value is inf if the hyperparameters are not finite or K is not positive definite.
+        """
+        m = s.shape[0]
+        y = y.reshape(m, -1)
+        output_dim = y.shape[1]
+        # The optimizer must go away from hyperparameters that give inf.
+        # A finite difference gradient near an inf value can give NaN hyperparameters.
+        if not bool(torch.isfinite(log_theta).all()):
+            return torch.tensor(math.inf, dtype=torch.float64)
+        try:
+            _, L = GaussianProcessRegression._cholesky(
+                kernel, 10**log_theta, noise, s
+            )
+        except np.linalg.LinAlgError:
+            return torch.tensor(math.inf, dtype=torch.float64)
+
+        # (y - mu)^T K^-1 (y - mu) = ||L^-1 (y - mu)||^2. With a regression basis,
+        # L^-1 (y - F beta) = (I - Q Q^T) L^-1 y, avoiding beta, mu and a second triangular solve.
+        z = torch.linalg.solve_triangular(L, y, upper=False)
+        if f is not None:
+            if f.shape[0] < f.shape[1]:
                 raise NotImplementedError(
                     "Chosen regression functions are not sufficiently linearly independent"
                 )
-            # Design parameters (beta: regression coefficient)
-            beta = np.linalg.solve(g_, np.matmul(np.transpose(q_), y_dash))
-            mu = np.einsum("ij,jk->ik", fx_, beta)
+            f_dash = torch.linalg.solve_triangular(L, f, upper=False)
+            q_, _ = torch.linalg.qr(f_dash)
+            z = z - q_ @ (q_.T @ z)
+        term1 = (z * z).sum()
+        term2 = 2 * output_dim * torch.log(torch.diagonal(L)).sum()
+        return 0.5 * (term1 + term2 + output_dim * m * math.log(2 * math.pi))
 
-        term1 = (y - mu).T @ (cho_solve((cc, True), y - mu))
-        term2 = 2 * np.sum(np.log(np.abs(np.diag(cc))))
+    @staticmethod
+    def _split(hyperparameters, noise):
+        """Return the kernel hyperparameters, the process standard deviation and the noise standard deviation."""
+        if noise:
+            return hyperparameters[:-2], hyperparameters[-2], hyperparameters[-1]
+        return hyperparameters[:-1], hyperparameters[-1], 0.0
 
-        return 0.5 * (term1 + term2 + m * np.log(2 * np.pi))[0, 0]
+    @staticmethod
+    def _check_regression_basis(f):
+        """Raise if the regression basis matrix does not have full column rank."""
+        if f.shape[0] < f.shape[1] or int(torch.linalg.matrix_rank(f)) != f.shape[1]:
+            raise NotImplementedError(
+                "Chosen regression functions are not sufficiently linearly independent"
+            )
+
+    @staticmethod
+    def _cholesky(kernel, hyperparameters, noise, s):
+        """
+        Assemble the covariance matrix K and its lower Cholesky factor L.
+
+        :raises numpy.linalg.LinAlgError: If K is not positive definite or not finite.
+        """
+        kernel = _differentiable(kernel)
+        kernel_parameters, sigma, noise_std = GaussianProcessRegression._split(
+            hyperparameters, noise
+        )
+        n = s.shape[0]
+        eye = torch.eye(n, dtype=torch.float64)
+        base = sigma**2 * kernel.matrix(s, s, kernel_parameters)
+        k = base + eye * noise_std**2
+        if not bool(torch.isfinite(k).all()):
+            raise np.linalg.LinAlgError("UQpy: The covariance matrix is not finite.")
+        L, info = torch.linalg.cholesky_ex(base + eye * (noise_std**2 + _JITTER))
+        if int(info) != 0:
+            raise np.linalg.LinAlgError(
+                "UQpy: The covariance matrix is not positive definite."
+            )
+        return k, L
+
+    @staticmethod
+    def _regression_coefficients(L, f, y):
+        """
+        Return the regression coefficients beta (Eq. 3.8 and 3.11, DACE).
+
+        The coefficients are the generalized least squares fit of Lophaven, Nielsen and Søndergaard, *DACE: A Matlab
+        Kriging Toolbox* (2002), computed from a QR factorization of the whitened regression matrix.
+        """
+        if f.shape[0] < f.shape[1]:
+            raise NotImplementedError(
+                "Chosen regression functions are not sufficiently linearly independent"
+            )
+        f_dash = torch.linalg.solve_triangular(L, f, upper=False)
+        y_dash = torch.linalg.solve_triangular(L, y, upper=False)
+        q_, g_ = torch.linalg.qr(f_dash)
+        # Check if F is a full rank matrix
+        if int(torch.linalg.matrix_rank(g_)) != f.shape[1]:
+            raise NotImplementedError(
+                "Chosen regression functions are not sufficiently linearly independent"
+            )
+        return torch.linalg.solve_triangular(g_, q_.T @ y_dash, upper=True)
+
+    @staticmethod
+    def _solve(kernel, hyperparameters, noise, s, y, f):
+        """
+        Factorize the covariance matrix of the training points for one set of hyperparameters.
+
+        All arguments except kernel and noise are float64 tensors. The kernel hyperparameters are passed to the kernel
+        explicitly. The kernel does not change.
+
+        :return: Covariance matrix K, its lower Cholesky factor, regression coefficients beta (or :any:`None`),
+         regression mean, and :code:`alpha = K^-1 (y - mean)`.
+        :raises numpy.linalg.LinAlgError: If K is not positive definite or not finite.
+        """
+        k, L = GaussianProcessRegression._cholesky(kernel, hyperparameters, noise, s)
+        beta, mu = None, 0
+        if f is not None:
+            beta = GaussianProcessRegression._regression_coefficients(L, f, y)
+            mu = f @ beta
+        alpha = torch.cholesky_solve(y - mu, L, upper=False)
+        return k, L, beta, mu, alpha

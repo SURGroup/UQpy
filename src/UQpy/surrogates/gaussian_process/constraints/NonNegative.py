@@ -46,11 +46,18 @@ class NonNegative(ConstraintsGPR):
             kwargs["obs_err"],
             kwargs["z_"],
         )
-        tmp_predict, tmp_error = pred(const_points, True, hyperparameters=10**theta_)
-        constraint1 = tmp_predict - z_ * tmp_error
+        const_points_2d = np.atleast_2d(const_points)
+        x_t_2d = np.atleast_2d(x_t)
+        n_const = const_points_2d.shape[0]
+        combined = np.vstack([const_points_2d, x_t_2d])
+        try:
+            tmp_predict, tmp_error = pred(combined, True, hyperparameters=10**theta_)
+        except np.linalg.LinAlgError:
+            n_outputs = np.atleast_2d(y_t).shape[1]
+            return np.full((n_const + x_t_2d.shape[0]) * n_outputs, -1e6)
 
-        tmp_predict2 = pred(x_t, False, hyperparameters=10**theta_)
-        constraint2 = obs_err - np.abs(y_t[:, 0] - tmp_predict2)
+        constraint1 = tmp_predict[:n_const] - z_ * tmp_error[:n_const]
+        constraint2 = obs_err - np.abs(y_t - tmp_predict[n_const:])
 
         constraints = np.concatenate((constraint1, constraint2), axis=None)
         return constraints

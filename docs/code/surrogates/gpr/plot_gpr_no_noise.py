@@ -155,8 +155,8 @@ ax.plot(X_test,y_test,'r--',linewidth=2,label='Test Function')
 ax.plot(X_train,y_train,'bo',markerfacecolor='b', markersize=10, label='Training Data')
 ax.plot(X_test,y_pred1,'b-', lw=2, label='GP Prediction')
 ax.plot(X_test, np.zeros((X_test.shape[0],1)))
-ax.fill_between(X_test.flatten(), y_pred1-1.96*y_std1,
-                y_pred1+1.96*y_std1,
+ax.fill_between(X_test.flatten(), (y_pred1-1.96*y_std1).flatten(),
+                (y_pred1+1.96*y_std1).flatten(),
                 facecolor='yellow',label='95% CI')
 ax.tick_params(axis='both', which='major', labelsize=12)
 ax.set_xlabel('x', fontsize=15)

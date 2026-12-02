@@ -36,5 +36,8 @@ class Matern(EuclideanKernel):
             tmp = 1 / (gamma(self.nu) * (2 ** (self.nu - 1)))
             tmp1 = stack**self.nu
             tmp2 = kv(self.nu, stack)
-            self.kernel_matrix = tmp * tmp1 * tmp2
+            # At zero distance, the formula gives 0 * inf. The correct value is 1.
+            with np.errstate(invalid="ignore"):
+                self.kernel_matrix = tmp * tmp1 * tmp2
+            self.kernel_matrix[stack == 0] = 1.0
         return self.kernel_matrix
